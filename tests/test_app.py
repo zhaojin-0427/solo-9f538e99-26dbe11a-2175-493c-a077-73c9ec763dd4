@@ -204,3 +204,129 @@ def test_observe_change_color_and_erase(client):
 def test_pages_render(client):
     for path in ("/blocks", "/observe", "/query", "/label"):
         assert client.get(path).status_code == 200
+
+
+def test_full_grid_12_blocks_save_and_query(client):
+    """12 块印版、32x32 全部有观测：保存与查询都正常（回归 RecursionError 500）。"""
+    import logic
+
+    colors = ["红", "红", "红", "蓝", "蓝", "蓝",
+              "黄", "黄", "绿", "绿", "赭", "赭"]
+    for i in range(12):
+        add_block(client, f"版{i+1}", colors[i])
+    ids = block_ids(client)
+    grid = [(x, y) for y in range(32) for x in range(32)]
+    # 每块版覆盖一半格子（奇偶交错），确保格格有版着墨
+    for i, bid in enumerate(ids):
+        for j, (x, y) in enumerate(grid):
+            if (j + i) % 2 == 0:
+                r = toggle(client, bid, x, y)
+                assert r.status_code == 200 and r.get_json()["ok"]
+    # 按版序 0..11 后印者定色生成观测，保证可满足
+    cell_owners = {}
+    for i, bid in enumerate(ids):
+        for j, (x, y) in enumerate(grid):
+            if (j + i) % 2 == 0:
+                cell_owners.setdefault((x, y), []).append(i)
+    for cell, owners in cell_owners.items():
+        top = owners[-1]
+        r = observe(client, cell[0], cell[1], colors[top])
+        assert r.status_code == 200 and r.get_json()["ok"], cell
+    assert len(q("SELECT * FROM observations", client.db_path)) == 1024
+
+    # 页面渲染不崩
+    assert client.get("/observe").status_code == 200
+    assert client.get("/blocks").status_code == 200
+    # 两版查询：确定则可收录，不确定则给出两条完整印序
+    page = client.get(f"/query?a={ids[0]}&b={ids[3]}")
+    assert page.status_code == 200
+    html = page.get_data(as_text=True)
+    assert ("都先于" in html) or ("先后不能确定" in html)
+    # 满格下无解退回也走正常 JSON，而不是 500
+    r = client.post("/observe/set",
+                    json={"x": 0, "y": 0, "color": "无版可印的色"})
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["ok"] is False and "无解" in body["msg"]
+    # 上次保存的格图原样保留
+    assert len(q("SELECT * FROM observations", client.db_path)) == 1024
+    assert logic  # 导入仅用于保持测试自解释
+
+
+def test_supplementary_same_color_keeps_label(client):
+    """同一组印版覆盖的第二格补记同色：已收录的确定结论继续留在展签。"""
+    add_block(client, "版甲", "红", "#cc0000")
+    add_block(client, "版乙", "蓝", "#0000cc")
+    add_block(client, "版丙", "红", "#cc3333")
+    a, b, c = block_ids(client)
+    # 三版都印 (0,0)、(1,1)：同色红有甲、丙两块责任版可换
+    for cell in ((0, 0), (1, 1)):
+        for bid in (a, b, c):
+            toggle(client, bid, cell[0], cell[1])
+    observe(client, 0, 0, "蓝")           # 乙必晚于甲
+    client.post("/label/collect", data={"a_id": a, "b_id": b})
+    assert q("SELECT status FROM label_entries", client.db_path)[0]["status"] == "active"
+
+    # 给另一格补记同样的墨色（两格由同一组版覆盖）：结论仍成立，展签保留
+    assert observe(client, 1, 1, "蓝").get_json()["ok"]
+    entry = q("SELECT * FROM label_entries", client.db_path)[0]
+    assert entry["status"] == "active"
+    html = client.get("/label").get_data(as_text=True)
+    assert "版甲" in html and "先于" in html
+
+    # 两格都改为红：混合状态本身无解，先擦再标；最终可满足（甲或丙垫后），
+    # 但甲乙先后不再确定 -> 结论转待复核
+    assert client.post("/observe/erase",
+                       json={"x": 0, "y": 0}).get_json()["ok"]
+    assert client.post("/observe/erase",
+                       json={"x": 1, "y": 1}).get_json()["ok"]
+    assert observe(client, 0, 0, "红").get_json()["ok"]
+    assert observe(client, 1, 1, "红").get_json()["ok"]
+    entry = q("SELECT * FROM label_entries", client.db_path)[0]
+    assert entry["status"] == "pending"
+
+
+def test_timeout_is_distinct_from_unsat_and_rolls_back(client, monkeypatch):
+    """校验未完成（超时）与确实无解分别提示，两种情况都保留旧格图与展签。"""
+    import logic
+
+    add_block(client, "版甲", "红", "#cc0000")
+    add_block(client, "版乙", "蓝", "#0000cc")
+    a, b = block_ids(client)
+    toggle(client, a, 0, 0)
+    toggle(client, b, 0, 0)
+    observe(client, 0, 0, "蓝")
+    client.post("/label/collect", data={"a_id": a, "b_id": b})
+
+    # 1) 确实无解：提示含“无解”，数据回滚
+    r = observe(client, 5, 5, "无人能印的色")
+    body = r.get_json()
+    assert body["ok"] is False and "无解" in body["msg"]
+    assert len(q("SELECT * FROM observations", client.db_path)) == 1
+    assert q("SELECT status FROM label_entries", client.db_path)[0]["status"] == "active"
+
+    # 2) 校验超时：提示含“校验未完成”，数据同样回滚，展签一条不动
+    def boom(*_a, **_kw):
+        raise logic.SearchBudgetExceeded()
+    monkeypatch.setattr(logic, "has_solution", boom)
+    r = observe(client, 2, 2, "红")
+    body = r.get_json()
+    assert r.status_code == 200 and body["ok"] is False
+    assert "校验未完成" in body["msg"] and "无解" not in body["msg"]
+    assert len(q("SELECT * FROM observations", client.db_path)) == 1
+    assert q("SELECT status FROM label_entries", client.db_path)[0]["status"] == "active"
+
+    # 3) has_solution 通过但展签复核超时：改动仍整体回滚，结论不误撤
+    monkeypatch.setattr(logic, "has_solution", lambda *_a, **_kw: True)
+    real_analyze = logic.analyze_pair
+
+    def fake_analyze(blocks, obs, ia, ib):
+        raise logic.SearchBudgetExceeded()
+    monkeypatch.setattr(logic, "analyze_pair", fake_analyze)
+    r = observe(client, 2, 2, "红")
+    body = r.get_json()
+    assert body["ok"] is False and "校验未完成" in body["msg"]
+    assert len(q("SELECT * FROM observations", client.db_path)) == 1
+    assert q("SELECT status FROM label_entries", client.db_path)[0]["status"] == "active"
+    monkeypatch.setattr(logic, "analyze_pair", real_analyze)
+

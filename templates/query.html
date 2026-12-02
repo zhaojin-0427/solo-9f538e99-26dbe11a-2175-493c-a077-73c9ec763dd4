@@ -26,7 +26,7 @@
     {% elif result.status == 'unsat' %}
     <p class="warn">当前观测下不存在相符印序（请检查观测与印版）。</p>
     {% elif result.status == 'timeout' %}
-    <p class="warn">印序校验超时，请简化后重试。</p>
+    <p class="warn">印序校验未完成（搜索超出预算），请稍后重试或简化观测后再查询。</p>
     {% elif result.status in ('a_first', 'b_first') %}
       {% set first = result.a if result.status == 'a_first' else result.b %}
       {% set second = result.b if result.status == 'a_first' else result.a %}

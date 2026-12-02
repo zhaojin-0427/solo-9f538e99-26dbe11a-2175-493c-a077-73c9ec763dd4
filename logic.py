@@ -10,8 +10,14 @@
 
 推理思路：对每个观测格子，指定一块"责任版" r（墨色与观测一致），
 则 r 必须晚于所有其他印到该格的版。于是一条印序相符，当且仅当
-它是某组责任版选择所产生先后约束的线性扩展。回溯枚举责任版选择，
-用传递闭包增量维护先后关系并检测环，即可判定/构造相符印序。
+它是某组责任版选择所产生先后约束的线性扩展。
+
+实现要点：
+- 先对观测格产生的约束去重：32x32 全标时大量格子产生完全相同的
+  责任候选与先后约束，去重后回溯深度只取决于"不同约束"的数量，
+  且整个搜索改为显式栈的迭代回溯，不再受 Python 递归深度限制。
+- 用传递闭包增量维护先后关系并检测环。
+- 每次 search() 使用独立的步数预算，analyze_pair 的两个方向互不挤占。
 """
 
 
@@ -23,16 +29,25 @@ SEARCH_BUDGET = 100_000
 
 
 def build_cell_data(blocks, observations):
-    """整理每个观测格子：印到它的版列表 B 与可作责任版的候选列表 C。"""
+    """整理观测格子产生的约束：(印到该格的版列表 B, 责任版候选 C)。
+
+    只保留彼此不同的约束（同 B、同候选集合的格子对印序的限制完全一样），
+    候选少的格子排前面，约束传播更快。
+    """
     cell_blocks = {}
     for idx, b in enumerate(blocks):
         for cell in b["cells"]:
             cell_blocks.setdefault(cell, []).append(idx)
+    seen = set()
     data = []
     for cell, color in observations.items():
-        B = cell_blocks.get(cell, [])
-        C = [i for i in B if blocks[i]["color"] == color]
-        data.append((B, C))
+        B = tuple(sorted(cell_blocks.get(cell, ())))
+        C = tuple(i for i in B if blocks[i]["color"] == color)
+        key = (B, C)
+        if key in seen:
+            continue
+        seen.add(key)
+        data.append((list(B), list(C)))
     # 候选少的格子先定，约束传播更快
     data.sort(key=lambda t: (len(t[1]), -len(t[0])))
     return data
@@ -41,11 +56,12 @@ def build_cell_data(blocks, observations):
 class OrderSolver:
     """对一组（印版, 观测）求解相符印序。每次任务建议新建实例。"""
 
-    def __init__(self, blocks, observations):
+    def __init__(self, blocks, observations, budget=SEARCH_BUDGET):
         self.n = len(blocks)
         self.data = build_cell_data(blocks, observations)
         # reach[i][j] 为真表示已约束 i 先于 j（传递闭包）
         self.reach = [[False] * self.n for _ in range(self.n)]
+        self.budget = budget
         self.steps = 0
 
     def _add_edge(self, u, v):
@@ -78,43 +94,73 @@ class OrderSolver:
     def search(self, extra_edges=()):
         """找一个符合观测且满足 extra_edges（(i, j) 表示 i 先于 j）的完整印序。
 
-        返回块下标列表（先印 -> 后印）；不存在返回 None。
+        返回块下标列表（先印 -> 后印）；不存在返回 None；超出预算抛
+        SearchBudgetExceeded。每次调用使用独立步数预算，且返回后闭包
+        恢复到调用前状态，同一 solver 可连续多次 search。
         """
+        self.steps = 0
+        reach = self.reach
         prefix_added = []
         for u, v in extra_edges:
             r = self._add_edge(u, v)
             if r is None:
-                self._undo(self.reach, prefix_added)
+                self._undo(reach, prefix_added)
                 return None
             prefix_added.append(r)
         try:
-            return self._backtrack(0)
+            return self._backtrack_iter()
         finally:
-            self._undo(self.reach, prefix_added)
+            self._undo(reach, prefix_added)
 
-    def _backtrack(self, k):
-        self.steps += 1
-        if self.steps > SEARCH_BUDGET:
-            raise SearchBudgetExceeded()
-        if k == len(self.data):
-            return self._linear_extension()
-        B, C = self.data[k]
-        for r in C:
-            added_all = []
-            ok = True
-            for x in B:
-                if x == r:
-                    continue
-                res = self._add_edge(x, r)
-                if res is None:
-                    ok = False
+    def _backtrack_iter(self):
+        """显式栈迭代回溯，避免观测格很多时递归过深。"""
+        reach = self.reach
+        data = self.data
+        # 每帧：[已试到的候选下标]；约束撤销信息存在 added_stack[k]
+        choice_stack = [0] * len(data)
+        added_stack = [None] * len(data)
+        k = 0
+        while True:
+            if k == len(data):
+                return self._linear_extension()
+            self.steps += 1
+            if self.steps > self.budget:
+                # 向上统一撤销本路径已加的约束后再抛出
+                for d in range(k - 1, -1, -1):
+                    self._undo(reach, added_stack[d])
+                    added_stack[d] = None
+                raise SearchBudgetExceeded()
+            B, C = data[k]
+            advanced = False
+            while choice_stack[k] < len(C):
+                r = C[choice_stack[k]]
+                choice_stack[k] += 1
+                added = []
+                ok = True
+                for x in B:
+                    if x == r:
+                        continue
+                    res = self._add_edge(x, r)
+                    if res is None:
+                        ok = False
+                        break
+                    added.append(res)
+                if ok:
+                    added_stack[k] = added
+                    if k + 1 < len(data):
+                        choice_stack[k + 1] = 0
+                    k += 1
+                    advanced = True
                     break
-                added_all.append(res)
-            out = self._backtrack(k + 1) if ok else None
-            self._undo(self.reach, added_all)
-            if out is not None:
-                return out
-        return None
+                # 该候选成环，撤销本格已加约束后试下一候选
+                self._undo(reach, added)
+            if not advanced:
+                # 当前格候选耗尽：回退一格
+                if k == 0:
+                    return None
+                k -= 1
+                self._undo(reach, added_stack[k])
+                added_stack[k] = None
 
     def _linear_extension(self):
         """对当前先后约束（无环）取一个拓扑序，取下标最小者保证确定性。"""
@@ -151,12 +197,13 @@ def analyze_pair(blocks, observations, ia, ib):
     - 'undetermined' 先后不能确定（附两条先后相反、都符合观测的完整印序
                      order_ab：ia 先于 ib；order_ba：ib 先于 ia）
     - 'unsat'        没有任何相符印序
-    - 'timeout'      超出搜索预算
+    - 'timeout'      超出搜索预算（两个方向各自独立预算）
     """
-    solver = OrderSolver(blocks, observations)
+    # 两个方向各用独立 solver / 独立预算，避免一次重搜索挤占另一次，
+    # 把本可确定的结论误判为超时。
     try:
-        w_ab = solver.search(extra_edges=((ia, ib),))
-        w_ba = solver.search(extra_edges=((ib, ia),))
+        w_ab = OrderSolver(blocks, observations).search(extra_edges=((ia, ib),))
+        w_ba = OrderSolver(blocks, observations).search(extra_edges=((ib, ia),))
     except SearchBudgetExceeded:
         return {"status": "timeout"}
     if w_ab is not None and w_ba is not None:

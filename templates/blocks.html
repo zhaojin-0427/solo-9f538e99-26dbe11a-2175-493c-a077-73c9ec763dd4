@@ -95,7 +95,14 @@ grid.addEventListener('click', async (ev) => {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({x: +c.dataset.x, y: +c.dataset.y})
   });
-  const data = await res.json();
+  let data;
+  try {
+    data = await res.json();
+  } catch (_e) {
+    alert('服务器处理失败，请重试；本次着墨改动未保存。');
+    location.reload();
+    return;
+  }
   if (!data.ok) { alert(data.msg); location.reload(); return; }
   c.classList.toggle('inked', data.inked);
   c.style.background = data.inked ? SEL_HEX

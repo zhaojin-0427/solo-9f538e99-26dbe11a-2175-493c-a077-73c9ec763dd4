@@ -67,7 +67,12 @@ def create_app(db_path=None):
     # ---------------- 改动校验与展签复核 ----------------
 
     def revalidate_labels(conn, blocks, obs):
-        """改动生效前复核展签：失去依据的结论撤下并标为待复核。"""
+        """改动生效前复核展签：失去依据的结论撤下并标为待复核。
+
+        若某条结论在校验时触发搜索超时（校验未完成），抛出
+        SearchBudgetExceeded，由 finalize_change 整体回滚，绝不能把
+        仍可能成立的结论误撤为待复核。
+        """
         idx = {b["id"]: i for i, b in enumerate(blocks)}
         entries = conn.execute(
             "SELECT * FROM label_entries WHERE status='active'").fetchall()
@@ -86,12 +91,14 @@ def create_app(db_path=None):
                     "UPDATE label_entries SET a_name=?, b_name=?, a_color=?, "
                     "b_color=?, updated_at=datetime('now','localtime') WHERE id=?",
                     (a["name"], b["name"], a["color"], b["color"], e["id"]))
+            elif res["status"] == "timeout":
+                # 校验未完成：交给 finalize_change 回滚本次改动
+                raise logic.SearchBudgetExceeded()
             else:
                 reason = {
                     "undetermined": "改动后两块版的先后已不能确定",
                     "b_first": "改动后相符印序支持相反的先后",
                     "unsat": "当前观测下不存在相符印序",
-                    "timeout": "印序校验超时",
                 }.get(res["status"], "结论失去依据")
                 conn.execute(
                     "UPDATE label_entries SET status='pending', reason=?, "
@@ -99,18 +106,23 @@ def create_app(db_path=None):
                     (reason, e["id"]))
 
     def finalize_change(conn):
-        """改动提交前校验。返回 (ok, msg)；无解或超时则回滚。"""
+        """改动提交前校验。返回 (ok, msg)；无解或超时则回滚。
+
+        两种失败分别提示，但都保留上次保存的格图与展签（回滚整个事务，
+        包括复核时对 label_entries 的改动）。
+        """
         blocks, obs = load_blocks(conn), load_obs(conn)
+        solvable = False
         try:
             solvable = logic.has_solution(blocks, obs)
             if solvable:
                 revalidate_labels(conn, blocks, obs)
         except logic.SearchBudgetExceeded:
             conn.rollback()
-            return False, "印序校验超时，本次改动已退回，原观测与展签照用。"
+            return False, "印序校验未完成（搜索超出预算），本次改动已退回，上次保存的格图与展签照用。"
         if not solvable:
             conn.rollback()
-            return False, "本次改动会导致没有任何印序符合观测，已退回，原观测与展签照用。"
+            return False, "本次改动会导致没有任何印序符合观测（确实无解），已退回，上次保存的格图与展签照用。"
         conn.commit()
         return True, None
 
@@ -341,6 +353,9 @@ def create_app(db_path=None):
             flash("印版选择无效，未收录。")
             return redirect(url_for("query_page"))
         res = logic.analyze_pair(blocks, obs, idx[a_id], idx[b_id])
+        if res["status"] == "timeout":
+            flash("印序校验未完成（搜索超出预算），本次未收录，请稍后重试或简化观测。")
+            return redirect(url_for("query_page", a=a_id, b=b_id))
         if res["status"] != "a_first":
             flash("该结论在当前观测下不成立，未收录。")
             return redirect(url_for("query_page", a=a_id, b=b_id))
@@ -394,8 +409,8 @@ def create_app(db_path=None):
                 msg = {"undetermined": "复核：当前观测下先后仍不能确定。",
                        "b_first": "复核：当前相符印序支持相反的先后。",
                        "unsat": "复核：当前观测下不存在相符印序。",
-                       "timeout": "复核：印序校验超时。"}.get(res["status"],
-                                                            "复核未通过。")
+                       "timeout": "复核：印序校验未完成（搜索超出预算），请稍后重试。"}.get(
+                    res["status"], "复核未通过。")
                 flash(msg)
         return redirect(url_for("blocks_page"))
 

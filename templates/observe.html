@@ -60,7 +60,14 @@ document.getElementById('obs-grid').addEventListener('click', async (ev) => {
     method: 'POST', headers: {'Content-Type': 'application/json'},
     body: JSON.stringify(body)
   });
-  const data = await res.json();
+  let data;
+  try {
+    data = await res.json();
+  } catch (_e) {
+    alert('服务器处理失败，请重试；本次点记未保存。');
+    location.reload();
+    return;
+  }
   if (!data.ok) { alert(data.msg); location.reload(); return; }
   if (current) {
     c.classList.add('obs');

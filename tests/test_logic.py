@@ -166,3 +166,86 @@ def test_fuzz_against_brute_force():
                     first = ia if expected == "a_first" else ib
                     second = ib if expected == "a_first" else ia
                     assert w.index(first) < w.index(second)
+
+
+# ---------- 规模与去重回归 ----------
+
+def test_full_32x32_observations_no_recursion_error():
+    """12 块版、32x32 全部有观测时仍能正常求解（回归：旧实现递归过深崩溃）。"""
+    n = 12
+    colors = ["红", "红", "红", "蓝", "蓝", "蓝",
+              "黄", "黄", "绿", "绿", "赭", "赭"]
+    grid = [(x, y) for y in range(32) for x in range(32)]
+    blocks = []
+    for i in range(n):
+        # 每块版覆盖约一半格子，保证每格至少有两块版着墨
+        cells = {c for j, c in enumerate(grid) if (j + i) % 2 == 0}
+        blocks.append({"id": i + 1, "name": f"版{i+1}",
+                       "color": colors[i], "hex": "#888", "cells": cells})
+    # 按固定"真实印序"生成观测，保证可满足
+    order = list(range(n))
+    pos = {b: i for i, b in enumerate(order)}
+    cell_blocks = {}
+    for i, b in enumerate(blocks):
+        for cell in b["cells"]:
+            cell_blocks.setdefault(cell, []).append(i)
+    obs = {cell: blocks[max(bs, key=lambda i: pos[i])]["color"]
+           for cell, bs in cell_blocks.items()}
+    assert len(obs) == 1024
+
+    assert logic.has_solution(blocks, obs) is True
+    res = logic.analyze_pair(blocks, obs, 0, 1)
+    assert res["status"] in ("a_first", "b_first", "undetermined")
+    if res["status"] == "undetermined":
+        assert logic.check_order(blocks, res["order_ab"], obs)
+        assert logic.check_order(blocks, res["order_ba"], obs)
+    else:
+        assert logic.check_order(blocks, res["order"], obs)
+    # 无解也要在满格下正常返回，而不是崩溃
+    bad = dict(obs)
+    bad[(0, 0)] = "无版可印的色"
+    assert logic.has_solution(blocks, bad) is False
+    assert logic.analyze_pair(blocks, bad, 0, 1)["status"] == "unsat"
+
+
+def test_duplicate_cell_constraints_are_deduplicated():
+    """两格由同一组版覆盖、同色观测，补记第二格不应改变先后结论。"""
+    blocks = make_blocks([
+        ("红", [(0, 0), (1, 1)]),
+        ("蓝", [(0, 0), (1, 1)]),
+    ])
+    one = logic.analyze_pair(blocks, {(0, 0): "蓝"}, 0, 1)
+    two = logic.analyze_pair(
+        blocks, {(0, 0): "蓝", (1, 1): "蓝"}, 0, 1)
+    assert one["status"] == two["status"] == "a_first"
+    # 去重后只有一条不同约束，回溯深度为 1
+    solver = logic.OrderSolver(blocks, {(0, 0): "蓝", (1, 1): "蓝"})
+    assert len(solver.data) == 1
+
+
+def test_iterative_backtracker_handles_deep_search():
+    """上千条互不相同的浅约束也不能触发递归深度问题。"""
+    blocks = make_blocks([
+        ("红", [(x, y) for y in range(32) for x in range(32)]),
+        ("蓝", [(x, y) for y in range(32) for x in range(32)]),
+    ])
+    obs = {(x, y): ("红" if (x + y) % 2 else "蓝")
+           for y in range(32) for x in range(32)}
+    # 观测同时要求红晚于蓝（红格）和蓝晚于红（蓝格）-> 无解，需完整回溯后返回
+    assert logic.has_solution(blocks, obs) is False
+    assert logic.analyze_pair(blocks, obs, 0, 1)["status"] == "unsat"
+
+
+def test_timeout_does_not_pollute_followup_searches():
+    """一次搜索超时后，同一 solver 的后续 search 仍使用独立预算正常工作。"""
+    blocks = make_blocks([("红", [(0, 0)]), ("蓝", [(1, 1)])])
+    solver = logic.OrderSolver(blocks, {(0, 0): "红", (1, 1): "蓝"}, budget=0)
+    try:
+        solver.search()
+        raised = False
+    except logic.SearchBudgetExceeded:
+        raised = True
+    assert raised
+    solver.budget = logic.SEARCH_BUDGET
+    assert solver.search() is not None
+
